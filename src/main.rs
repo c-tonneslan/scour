@@ -16,6 +16,7 @@ use clap::Parser;
 
 use matcher::{CaseMode, MatchOptions, Matcher};
 use output::{Mode, OutputOptions};
+use search::SearchOptions;
 use walk::WalkConfig;
 
 #[derive(Parser)]
@@ -46,6 +47,10 @@ struct Args {
     /// Only match the pattern on word boundaries.
     #[arg(short = 'w', long = "word-regexp")]
     word: bool,
+
+    /// Invert the match: print lines that don't match the pattern.
+    #[arg(short = 'v', long = "invert-match")]
+    invert: bool,
 
     /// Print only the path of each file that contains a match.
     #[arg(short = 'l', long = "files-with-matches")]
@@ -126,13 +131,16 @@ fn main() -> ExitCode {
         color,
     };
     // -l only needs to know whether a file matches, not every line.
-    let stop_early = mode == Mode::FilesWithMatches;
+    let search_opts = SearchOptions {
+        stop_early: mode == Mode::FilesWithMatches,
+        invert: args.invert,
+    };
 
     let found = AtomicBool::new(false);
 
     // No paths given and stdin is piped in: search the stream, not the disk.
     if args.paths.is_empty() && !io::stdin().is_terminal() {
-        match search::search_stdin(&matcher, stop_early) {
+        match search::search_stdin(&matcher, search_opts) {
             Ok(result) if !result.binary => {
                 let block = output::format_result(&PathBuf::from("<stdin>"), &result, &out_opts);
                 if !block.is_empty() {
@@ -165,7 +173,7 @@ fn main() -> ExitCode {
 
     let stdout = Mutex::new(io::stdout());
     walk::walk(&roots, &config, |path| {
-        let result = match search::search_file(path, &matcher, stop_early) {
+        let result = match search::search_file(path, &matcher, search_opts) {
             Ok(result) => result,
             Err(e) => {
                 eprintln!("scour: {}: {}", path.display(), e);

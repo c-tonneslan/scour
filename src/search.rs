@@ -29,9 +29,17 @@ impl FileResult {
     }
 }
 
-/// Search `data` line by line. `stop_early` returns after the first match,
-/// which is all the `-l` (files-with-matches) mode needs.
-pub fn search_bytes(data: &[u8], matcher: &Matcher, stop_early: bool) -> FileResult {
+#[derive(Clone, Copy)]
+pub struct SearchOptions {
+    /// Return as soon as one match (or non-match, in inverted mode) is found,
+    /// which is all the `-l` (files-with-matches) mode needs.
+    pub stop_early: bool,
+    /// Print the lines that don't match the pattern, like `grep -v`.
+    pub invert: bool,
+}
+
+/// Search `data` line by line.
+pub fn search_bytes(data: &[u8], matcher: &Matcher, opts: SearchOptions) -> FileResult {
     if data.is_empty() {
         return FileResult::empty();
     }
@@ -53,13 +61,17 @@ pub fn search_bytes(data: &[u8], matcher: &Matcher, stop_early: bool) -> FileRes
     for (i, raw_line) in data.split(|&b| b == b'\n').enumerate() {
         // Tolerate Windows CRLF endings.
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if matcher.is_match(line) {
+        let hit = matcher.is_match(line) != opts.invert;
+        if hit {
+            // Inverted lines have nothing meaningful to highlight, so don't
+            // bother running the find iterator over them again.
+            let ranges = if opts.invert { Vec::new() } else { matcher.match_ranges(line) };
             matches.push(LineMatch {
                 line_number: (i + 1) as u64,
                 text: line.to_vec(),
-                ranges: matcher.match_ranges(line),
+                ranges,
             });
-            if stop_early {
+            if opts.stop_early {
                 break;
             }
         }
@@ -70,15 +82,15 @@ pub fn search_bytes(data: &[u8], matcher: &Matcher, stop_early: bool) -> FileRes
     }
 }
 
-pub fn search_file(path: &Path, matcher: &Matcher, stop_early: bool) -> io::Result<FileResult> {
+pub fn search_file(path: &Path, matcher: &Matcher, opts: SearchOptions) -> io::Result<FileResult> {
     let data = fs::read(path)?;
-    Ok(search_bytes(&data, matcher, stop_early))
+    Ok(search_bytes(&data, matcher, opts))
 }
 
-pub fn search_stdin(matcher: &Matcher, stop_early: bool) -> io::Result<FileResult> {
+pub fn search_stdin(matcher: &Matcher, opts: SearchOptions) -> io::Result<FileResult> {
     let mut data = Vec::new();
     io::stdin().lock().read_to_end(&mut data)?;
-    Ok(search_bytes(&data, matcher, stop_early))
+    Ok(search_bytes(&data, matcher, opts))
 }
 
 #[cfg(test)]
@@ -98,10 +110,14 @@ mod tests {
         .unwrap()
     }
 
+    fn defaults() -> SearchOptions {
+        SearchOptions { stop_early: false, invert: false }
+    }
+
     #[test]
     fn finds_matching_lines_with_one_based_numbers() {
         let m = matcher("cat");
-        let r = search_bytes(b"a dog\na cat\nthe cat sat\n", &m, false);
+        let r = search_bytes(b"a dog\na cat\nthe cat sat\n", &m, defaults());
         assert_eq!(r.matches.len(), 2);
         assert_eq!(r.matches[0].line_number, 2);
         assert_eq!(r.matches[1].line_number, 3);
@@ -110,21 +126,21 @@ mod tests {
     #[test]
     fn no_phantom_line_for_a_trailing_newline() {
         let m = matcher(".*");
-        let r = search_bytes(b"one\ntwo\n", &m, false);
+        let r = search_bytes(b"one\ntwo\n", &m, defaults());
         assert_eq!(r.matches.len(), 2);
     }
 
     #[test]
     fn stop_early_returns_after_the_first_hit() {
         let m = matcher("x");
-        let r = search_bytes(b"x\nx\nx\n", &m, true);
+        let r = search_bytes(b"x\nx\nx\n", &m, SearchOptions { stop_early: true, invert: false });
         assert_eq!(r.matches.len(), 1);
     }
 
     #[test]
     fn binary_input_is_flagged_not_searched() {
         let m = matcher("data");
-        let r = search_bytes(b"data\x00more data", &m, false);
+        let r = search_bytes(b"data\x00more data", &m, defaults());
         assert!(r.binary);
         assert!(r.matches.is_empty());
     }
@@ -132,7 +148,7 @@ mod tests {
     #[test]
     fn crlf_endings_do_not_block_an_end_anchor() {
         let m = matcher("done$");
-        let r = search_bytes(b"job done\r\nstill going\r\n", &m, false);
+        let r = search_bytes(b"job done\r\nstill going\r\n", &m, defaults());
         assert_eq!(r.matches.len(), 1);
         assert_eq!(r.matches[0].line_number, 1);
     }
@@ -140,6 +156,21 @@ mod tests {
     #[test]
     fn empty_input_has_no_matches() {
         let m = matcher(".*");
-        assert!(search_bytes(b"", &m, false).matches.is_empty());
+        assert!(search_bytes(b"", &m, defaults()).matches.is_empty());
+    }
+
+    #[test]
+    fn invert_returns_the_non_matching_lines() {
+        let m = matcher("cat");
+        let r = search_bytes(
+            b"a dog\na cat\nthe cat sat\nbird\n",
+            &m,
+            SearchOptions { stop_early: false, invert: true },
+        );
+        assert_eq!(r.matches.len(), 2);
+        assert_eq!(r.matches[0].line_number, 1);
+        assert_eq!(r.matches[1].line_number, 4);
+        // Inverted lines have nothing to highlight.
+        assert!(r.matches[0].ranges.is_empty());
     }
 }
