@@ -169,3 +169,180 @@ fn is_ignored(path: &Path, is_dir: bool, stack: &[(PathBuf, Arc<Gitignore>)]) ->
     }
     decision == Some(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::Mutex;
+
+    use tempfile::TempDir;
+
+    fn write(p: &Path, content: &str) {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    /// Walk `root` with the given config and return every file path the
+    /// callback saw, made relative to `root` and normalized to forward
+    /// slashes so the assertions are platform-independent.
+    fn walk_collect(root: &Path, config: &WalkConfig) -> HashSet<String> {
+        let seen = Mutex::new(HashSet::new());
+        walk(&[root.to_path_buf()], config, |p| {
+            let rel = p.strip_prefix(root).unwrap_or(p);
+            let s = rel.to_string_lossy().replace('\\', "/");
+            seen.lock().unwrap().insert(s);
+        });
+        seen.into_inner().unwrap()
+    }
+
+    fn default_config() -> WalkConfig {
+        WalkConfig {
+            respect_gitignore: true,
+            include_hidden: false,
+            threads: 2,
+        }
+    }
+
+    #[test]
+    fn walks_files_at_any_depth() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join("a.txt"), "");
+        write(&root.join("sub/b.txt"), "");
+        write(&root.join("sub/deep/c.txt"), "");
+
+        let got = walk_collect(root, &default_config());
+        assert_eq!(
+            got,
+            HashSet::from([
+                "a.txt".to_string(),
+                "sub/b.txt".to_string(),
+                "sub/deep/c.txt".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn gitignore_excludes_matching_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        write(&root.join("keep.txt"), "");
+        write(&root.join("drop.log"), "");
+
+        let got = walk_collect(root, &default_config());
+        assert!(got.contains("keep.txt"));
+        assert!(!got.contains("drop.log"));
+    }
+
+    #[test]
+    fn nested_negation_re_includes_a_parent_excluded_path() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        write(&root.join("sub/.gitignore"), "!keep.log\n");
+        write(&root.join("top.log"), "");
+        write(&root.join("sub/keep.log"), "");
+
+        let got = walk_collect(root, &default_config());
+        assert!(!got.contains("top.log"));
+        assert!(got.contains("sub/keep.log"));
+    }
+
+    #[test]
+    fn hidden_files_are_skipped_by_default() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".secret.txt"), "");
+        write(&root.join("visible.txt"), "");
+        write(&root.join(".hidden_dir/inside.txt"), "");
+
+        let got = walk_collect(root, &default_config());
+        assert_eq!(got, HashSet::from(["visible.txt".to_string()]));
+    }
+
+    #[test]
+    fn include_hidden_walks_dotfiles_and_dot_directories() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".secret.txt"), "");
+        write(&root.join(".hidden_dir/inside.txt"), "");
+
+        let got = walk_collect(
+            root,
+            &WalkConfig {
+                respect_gitignore: true,
+                include_hidden: true,
+                threads: 2,
+            },
+        );
+        assert!(got.contains(".secret.txt"));
+        assert!(got.contains(".hidden_dir/inside.txt"));
+    }
+
+    #[test]
+    fn dot_git_directory_is_skipped_even_with_include_hidden() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".git/HEAD"), "");
+        write(&root.join("main.rs"), "");
+
+        let got = walk_collect(
+            root,
+            &WalkConfig {
+                respect_gitignore: true,
+                include_hidden: true,
+                threads: 2,
+            },
+        );
+        assert!(got.contains("main.rs"));
+        assert!(!got.iter().any(|s| s.starts_with(".git/")));
+    }
+
+    #[test]
+    fn no_ignore_walks_gitignored_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        write(&root.join("drop.log"), "");
+
+        let got = walk_collect(
+            root,
+            &WalkConfig {
+                respect_gitignore: false,
+                include_hidden: false,
+                threads: 2,
+            },
+        );
+        assert!(got.contains("drop.log"));
+    }
+
+    #[test]
+    fn single_file_root_is_passed_through() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("only.txt");
+        write(&file, "");
+
+        let seen = Mutex::new(Vec::new());
+        walk(&[file.clone()], &default_config(), |p| {
+            seen.lock().unwrap().push(p.to_path_buf());
+        });
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen, vec![file]);
+    }
+
+    #[test]
+    fn unreadable_root_does_not_crash() {
+        // A path that just isn't there. The walker should print to stderr
+        // (we ignore stderr here) and return cleanly.
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("does_not_exist");
+        walk(&[missing], &default_config(), |_| {
+            panic!("callback should not fire for a missing root");
+        });
+    }
+}
